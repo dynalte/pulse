@@ -40,6 +40,8 @@ const APP_VERSION = '0.2.0';
 const VAPID_SUBJECT = 'mailto:admin@pulse.local';
 // =====================================================================
 
+require_once __DIR__ . '/lib/accounts.php';
+
 error_reporting(E_ALL);
 ini_set('display_errors', '0');
 ini_set('log_errors', '1');
@@ -176,6 +178,22 @@ function valid_email(string $e): bool
 function normalize_username(string $u): string
 {
     return strtolower(trim(ltrim($u, '@')));
+}
+
+/** Identifiant Pulse libre dérivé d'un email (compte créé dans une autre app). */
+function pulse_unique_username(string $email): string
+{
+    $base = preg_replace('/[^a-z0-9._]/', '', strtolower((string) strtok($email, '@'))) ?: 'user';
+    $base = substr($base, 0, 21) ?: 'user';
+    if (strlen($base) < 3) $base = str_pad($base, 3, '0');
+    $candidate = $base;
+    $i = 1;
+    while (true) {
+        $st = db()->prepare('SELECT COUNT(*) FROM users WHERE username = ?');
+        $st->execute([$candidate]);
+        if ((int) $st->fetchColumn() === 0) return $candidate;
+        $candidate = substr($base, 0, 20) . $i++;
+    }
 }
 
 function request_ip(): string
@@ -642,6 +660,7 @@ function auth(): array
     }
 
     if ((int)$u['active'] !== 1) fail('Session expirée ou compte désactivé.', 401);
+    if (!accounts_is_active((string)$u['email'])) fail('Session expirée ou compte désactivé.', 401);
     if ($t - (int)$u['last_seen'] > 25) {
         db()->prepare('UPDATE users SET last_seen = ? WHERE id = ?')->execute([$t, (int)$u['id']]);
         if ($authType === 'session') {
@@ -2138,8 +2157,11 @@ function bootstrap_action(): void
         $t = now();
         $notif = json_encode(['enabled' => true, 'messages' => true, 'groups' => true, 'preview' => true, 'sound' => true, 'badge' => true]);
         $privacy = json_encode(['lastSeen' => 'contacts', 'profilePhoto' => 'contacts']);
-        $st = $pdo->prepare('INSERT INTO users(email, username, name, password_hash, role, created_at, last_seen, notif, privacy) VALUES(?,?,?,?, \'admin\', ?,?,?,?)');
-        $st->execute([$email, $username, $name, password_hash($password, PASSWORD_DEFAULT), $t, $t, $notif, $privacy]);
+        if (!accounts_find($email)) {
+            accounts_create($email, $name, $password, 'admin');
+        }
+        $st = $pdo->prepare('INSERT INTO users(email, username, name, password_hash, role, created_at, last_seen, notif, privacy) VALUES(?,?,?,\'\', \'admin\', ?,?,?,?)');
+        $st->execute([$email, $username, $name, $t, $t, $notif, $privacy]);
         $id = (int)$pdo->lastInsertId();
         $pdo->commit();
     } catch (Throwable $e) {
@@ -2163,15 +2185,36 @@ function login_action(): void
     $st = db()->prepare('SELECT * FROM users WHERE email = ? OR username = ? LIMIT 1');
     $st->execute([$login, $login]);
     $u = $st->fetch();
-    if (!$u || !password_verify($password, (string)$u['password_hash'])) {
+    $email = $u ? (string)$u['email'] : $login;
+    if (!$u && !filter_var($login, FILTER_VALIDATE_EMAIL)) {
         throttle_fail($key);
         fail('Identifiant ou mot de passe incorrect.', 401);
     }
-    if ((int)$u['active'] !== 1) fail('Ce compte est désactivé. Contactez l’administrateur.', 403);
-    throttle_clear($key);
-    if (password_needs_rehash((string)$u['password_hash'], PASSWORD_DEFAULT)) {
-        db()->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([password_hash($password, PASSWORD_DEFAULT), (int)$u['id']]);
+    $central = accounts_login($email, $password);
+    if (!$central && $u) {
+        // Migration transparente : reprend l'ancien mot de passe de cette app.
+        $central = accounts_migrate($email, (string)$u['name'], $password, (string)$u['password_hash'], accounts_role_for((string)($u['role'] ?? '')));
+        if ($central) {
+            db()->prepare("UPDATE users SET password_hash = '' WHERE id = ?")->execute([(int)$u['id']]);
+        }
     }
+    if (!$central) {
+        throttle_fail($key);
+        fail('Identifiant ou mot de passe incorrect.', 401);
+    }
+    if (!$u) {
+        // Compte créé dans une autre app : profil Pulse minimal.
+        $t = now();
+        $username = pulse_unique_username($email);
+        db()->prepare("INSERT INTO users(email, username, name, password_hash, role, created_at, last_seen) VALUES(?,?,?,'','member',?,0)")
+            ->execute([$email, $username, (string)$central['name'], $t]);
+        $st = db()->prepare('SELECT * FROM users WHERE id = ?');
+        $st->execute([(int)db()->lastInsertId()]);
+        $u = $st->fetch();
+    }
+    if ((int)$u['active'] !== 1) fail('Ce compte est désactivé. Contactez l’administrateur.', 403);
+    if (!accounts_is_active($email)) fail('Ce compte est désactivé. Contactez l’administrateur.', 403);
+    throttle_clear($key);
     $token = create_session((int)$u['id']);
     $st = db()->prepare('SELECT * FROM users WHERE id = ?');
     $st->execute([(int)$u['id']]);
@@ -2231,8 +2274,19 @@ function register_action(): void
         $notif = json_encode(['enabled' => true, 'messages' => true, 'groups' => true, 'preview' => true, 'sound' => true, 'badge' => true]);
         $privacy = json_encode(['lastSeen' => 'contacts', 'profilePhoto' => 'contacts']);
         $role = (string)$fresh['role'] === 'admin' ? 'admin' : 'member';
-        $st = $pdo->prepare('INSERT INTO users(email, username, name, password_hash, role, created_at, last_seen, notif, privacy) VALUES(?,?,?,?,?,?,?,?,?)');
-        $st->execute([$email, $username, $name, password_hash($password, PASSWORD_DEFAULT), $role, $t, $t, $notif, $privacy]);
+        $central = accounts_find($email);
+        if ($central) {
+            if ((string)$central['pass_hash'] === '') {
+                accounts_set_password($email, $password);
+            } elseif (!accounts_login($email, $password)) {
+                $pdo->rollBack();
+                fail('Un compte existe déjà avec cette adresse e-mail : mot de passe incorrect.');
+            }
+        } else {
+            accounts_create($email, $name, $password, $role);
+        }
+        $st = $pdo->prepare('INSERT INTO users(email, username, name, password_hash, role, created_at, last_seen, notif, privacy) VALUES(?,?,?,\'\',?,?,?,?,?)');
+        $st->execute([$email, $username, $name, $role, $t, $t, $notif, $privacy]);
         $id = (int)$pdo->lastInsertId();
         // L'invitant et le nouvel inscrit sont contacts acceptés d'office.
         $inviter = (int)$fresh['created_by'];
@@ -2418,9 +2472,10 @@ function password_change_action(array $user): void
     $current = (string)p('current', '');
     $next = (string)p('next', '');
     if (strlen($next) < 8) fail('Le nouveau mot de passe doit contenir au moins 8 caractères.');
-    if (!password_verify($current, (string)$user['password_hash'])) fail('Mot de passe actuel incorrect.', 403);
-    db()->prepare('UPDATE users SET password_hash = ?, password_changed_at = ? WHERE id = ?')
-        ->execute([password_hash($next, PASSWORD_DEFAULT), now(), (int)$user['id']]);
+    if (!accounts_login((string)$user['email'], $current)) fail('Mot de passe actuel incorrect.', 403);
+    accounts_set_password((string)$user['email'], $next);
+    db()->prepare("UPDATE users SET password_hash = '', password_changed_at = ? WHERE id = ?")
+        ->execute([now(), (int)$user['id']]);
     db()->prepare('DELETE FROM sessions WHERE user_id = ? AND token <> ?')
         ->execute([(int)$user['id'], (string)$user['session_token']]);
     // Un changement de mot de passe révoque aussi les jetons d'accès personnels.
