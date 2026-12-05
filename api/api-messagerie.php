@@ -661,6 +661,7 @@ function auth(): array
 
     if ((int)$u['active'] !== 1) fail('Session expirée ou compte désactivé.', 401);
     if (!accounts_is_active((string)$u['email'])) fail('Session expirée ou compte désactivé.', 401);
+    if (!accounts_app_allowed((string)$u['email'], 'pulse')) fail('Accès à Pulse non autorisé pour ce compte.', 403);
     if ($t - (int)$u['last_seen'] > 25) {
         db()->prepare('UPDATE users SET last_seen = ? WHERE id = ?')->execute([$t, (int)$u['id']]);
         if ($authType === 'session') {
@@ -2214,6 +2215,7 @@ function login_action(): void
     }
     if ((int)$u['active'] !== 1) fail('Ce compte est désactivé. Contactez l’administrateur.', 403);
     if (!accounts_is_active($email)) fail('Ce compte est désactivé. Contactez l’administrateur.', 403);
+    if (!accounts_app_allowed($email, 'pulse')) fail('Accès à Pulse non autorisé pour ce compte.', 403);
     throttle_clear($key);
     $token = create_session((int)$u['id']);
     $st = db()->prepare('SELECT * FROM users WHERE id = ?');
@@ -2284,6 +2286,10 @@ function register_action(): void
             }
         } else {
             accounts_create($email, $name, $password, $role);
+        }
+        if (!accounts_app_allowed($email, 'pulse')) {
+            $pdo->rollBack();
+            fail('Accès à Pulse non autorisé pour ce compte.', 403);
         }
         $st = $pdo->prepare('INSERT INTO users(email, username, name, password_hash, role, created_at, last_seen, notif, privacy) VALUES(?,?,?,\'\',?,?,?,?,?)');
         $st->execute([$email, $username, $name, $role, $t, $t, $notif, $privacy]);
